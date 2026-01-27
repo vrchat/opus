@@ -1166,6 +1166,12 @@ OPUS_EXPORT int opus_multistream_packet_pad(unsigned char *data, opus_int32 len,
   */
 OPUS_EXPORT OPUS_WARN_UNUSED_RESULT opus_int32 opus_multistream_packet_unpad(unsigned char *data, opus_int32 len, int nb_streams);
 
+/** VRChat: Specific wrappers since il2cpp doesn't support variadic functions on some platforms. **/
+OPUS_EXPORT int opus_encoder_ctl_set(OpusEncoder *st, int request, int value) OPUS_ARG_NONNULL(1);
+OPUS_EXPORT int opus_decoder_ctl_set(OpusDecoder *st, int request, int value) OPUS_ARG_NONNULL(1);
+OPUS_EXPORT int opus_encoder_ctl_get(OpusEncoder *st, int request, int *value) OPUS_ARG_NONNULL(1) OPUS_ARG_NONNULL(3);
+OPUS_EXPORT int opus_decoder_ctl_get(OpusDecoder *st, int request, int *value) OPUS_ARG_NONNULL(1) OPUS_ARG_NONNULL(3);
+
 /**@}*/
 
 #ifdef __cplusplus

@@ -396,3 +396,21 @@ int opus_packet_parse(const unsigned char *data, opus_int32 len,
    return opus_packet_parse_impl(data, len, 0, out_toc,
                                  frames, size, payload_offset, NULL, NULL, NULL);
 }
+
+/** VRChat: Specific wrappers since il2cpp doesn't support variadic functions on some platforms. **/
+OPUS_EXPORT int opus_encoder_ctl_set(OpusEncoder *st, int request, int value) OPUS_ARG_NONNULL(1)
+{
+    return opus_encoder_ctl(st, request, value);
+}
+OPUS_EXPORT int opus_decoder_ctl_set(OpusDecoder *st, int request, int value) OPUS_ARG_NONNULL(1)
+{
+    return opus_decoder_ctl(st, request, value);
+}
+OPUS_EXPORT int opus_encoder_ctl_get(OpusEncoder *st, int request, int *value) OPUS_ARG_NONNULL(1) OPUS_ARG_NONNULL(3)
+{
+    return opus_encoder_ctl(st, request, value);
+}
+OPUS_EXPORT int opus_decoder_ctl_get(OpusDecoder *st, int request, int *value) OPUS_ARG_NONNULL(1) OPUS_ARG_NONNULL(3)
+{
+    return opus_decoder_ctl(st, request, value);
+}
