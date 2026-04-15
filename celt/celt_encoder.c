@@ -2648,10 +2648,11 @@ int celt_encode_with_ec(CELTEncoder * OPUS_RESTRICT st, const opus_res * pcm, in
    else
       st->lastCodedBands = codedBands;
 
-   /* Dual enhancement: save codedBands — marks the save buffer as complete */
+   /* Dual enhancement: save codedBands and base allocation */
    if (st->dual_save != NULL) {
       st->dual_save->codedBands = codedBands;
-      st->dual_save->valid = 1;
+      st->dual_save->nbEBands = nbEBands;
+      OPUS_COPY(st->dual_save->base_pulses, pulses, nbEBands);
    }
 
    quant_fine_energy(mode, start, end, oldBandE, error, NULL, fine_quant, enc, C);
@@ -2734,6 +2735,13 @@ int celt_encode_with_ec(CELTEncoder * OPUS_RESTRICT st, const opus_res * pcm, in
          energyError[i+c*nbEBands] = MAXG(-GCONST(0.5f), MING(GCONST(0.5f), error[i+c*nbEBands]));
       }
    } while (++c < C);
+
+   /* Dual enhancement: save energy error after all base energy quantisation */
+   if (st->dual_save != NULL) {
+      OPUS_COPY(st->dual_save->error, error, C * nbEBands);
+      st->dual_save->valid = 1;
+   }
+
 #ifdef ENABLE_QEXT
    if (qext_bytes > 0)
       quant_energy_finalise(mode, start, end, NULL, error_bak, fine_quant, fine_priority, nbCompressedBytes*8-ec_tell(enc), enc, C);

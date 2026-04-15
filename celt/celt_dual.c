@@ -8,6 +8,7 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #include "celt_dual.h"
 #include "celt_dual_internal.h"
 #include "celt.h"
@@ -79,6 +80,10 @@ void celt_dual_enh_link(CeltDualEnhEncoder *st, void *base_encoder)
     celt_encoder_set_dual_save(base_encoder, &st->save);
 }
 
+/* Number of bits per band per channel for fine energy correction.
+   4 bits: step=0.0625 ≈ 0.375 dB, cost=84 bits/frame for 21-band mono */
+#define ENH_FINE_BITS 4
+
 int celt_dual_enh_encode(
     CeltDualEnhEncoder *st,
     unsigned char *data,
@@ -88,7 +93,7 @@ int celt_dual_enh_encode(
     const opus_int16 *eBands;
     struct celt_dual_save *sv;
     ec_enc enc;
-    int i, M;
+    int i, c, M;
     int start, end;
     opus_int32 total_bits, balance;
     int pulses[DUAL_MAX_BANDS];
@@ -110,21 +115,37 @@ int celt_dual_enh_encode(
     end = sv->end;
     M = 1 << sv->LM;
 
-    /* Header byte: codedBands tells the decoder where enhancement begins */
-    data[0] = (unsigned char)sv->codedBands;
-
-    if (start >= end) {
-        /* All bands already coded by base -- nothing to enhance */
-        sv->valid = 0;
-        RESTORE_STACK;
-        return 1;
-    }
+    /* Header byte: PVQ start band (= codedBands) */
+    data[0] = (unsigned char)start;
 
     ec_enc_init(&enc, data + 1, (opus_uint32)(max_data_bytes - 1));
 
-    total_bits = (opus_int32)(max_data_bytes - 1) * (8 << BITRES);
+    /* Fine energy correction for ALL bands (0..end).
+       4-bit uniform quantiser per band per channel.
+       Range [-0.5, 0.5), step = 1/16.  Midpoint reconstruction. */
+    for (i = sv->start; i < end; i++) {
+        c = 0;
+        do {
+            float e = sv->error[i + c * sv->nbEBands];
+            int code = (int)floor((e + 0.5f) * (1 << ENH_FINE_BITS));
+            if (code < 0) code = 0;
+            if (code > (1 << ENH_FINE_BITS) - 1) code = (1 << ENH_FINE_BITS) - 1;
+            ec_enc_bits(&enc, code, ENH_FINE_BITS);
+        } while (++c < sv->C);
+    }
 
-    /* Distribute bits across uncoded bands proportional to band size */
+    if (start >= end) {
+        /* All bands coded by base — fine energy only */
+        ec_enc_done(&enc);
+        sv->valid = 0;
+        RESTORE_STACK;
+        return max_data_bytes;
+    }
+
+    /* Remaining bits for PVQ across uncoded bands */
+    total_bits = (opus_int32)(max_data_bytes - 1) * (8 << BITRES)
+               - (opus_int32)ec_tell_frac(&enc);
+
     {
         int total_coeffs = 0;
         opus_int32 bits_used = 0;
@@ -148,9 +169,8 @@ int celt_dual_enh_encode(
         balance = total_bits - bits_used;
     }
 
-    /* Encode PVQ spectral shape for uncoded bands from original
-       (pre-quantization) normalized coefficients.
-       Band energies are shared with the base stream. */
+    /* PVQ-encode original (pre-quant) normalized coefficients for uncoded bands.
+       Coded bands keep the base encoder's (optimally allocated) PVQ. */
     OPUS_CLEAR(collapse_masks, end);
     quant_all_bands(1, mode, start, end,
           sv->X, sv->C == 2 ? sv->X + sv->N : NULL,
@@ -231,13 +251,15 @@ void celt_dual_enh_clear(void *base_decoder)
 /* --- Enhancement overlay (called from decoder hook in celt_decoder.c) --- */
 
 void celt_dual_overlay_enhancement(
-    const CELTMode *mode, celt_norm *X, int C, int N, int M, int LM,
-    int end,
+    const CELTMode *mode, celt_norm *X, celt_glog *oldBandE,
+    int C, int N, int M, int LM, int start, int end,
+    const int *base_pulses,
     const unsigned char *enh_data, int enh_len)
 {
     const opus_int16 *eBands;
+    int nbEBands;
     ec_dec dec;
-    int i, start;
+    int i, c, pvq_start;
     opus_int32 total_bits, balance;
     int pulses[DUAL_MAX_BANDS];
     int tf_res[DUAL_MAX_BANDS];
@@ -248,28 +270,45 @@ void celt_dual_overlay_enhancement(
     if (enh_data == NULL || enh_len < 2)
         return;
 
-    start = enh_data[0]; /* codedBands: bands below this are kept from base */
-    if (start >= end || start < 0)
-        return;
+    pvq_start = enh_data[0]; /* PVQ enhancement start band */
+    if (pvq_start < 0) pvq_start = 0;
+    if (pvq_start > end) pvq_start = end;
 
     eBands = mode->eBands;
+    nbEBands = mode->nbEBands;
 
     ec_dec_init(&dec, (unsigned char *)(enh_data + 1), (opus_uint32)(enh_len - 1));
 
-    total_bits = (opus_int32)(enh_len - 1) * (8 << BITRES);
+    /* Decode fine energy corrections for ALL bands (start..end) */
+    for (i = start; i < end; i++) {
+        c = 0;
+        do {
+            int code = ec_dec_bits(&dec, ENH_FINE_BITS);
+            celt_glog correction = (code + 0.5f) / (1 << ENH_FINE_BITS) - 0.5f;
+            oldBandE[i + c * nbEBands] += correction;
+        } while (++c < C);
+    }
 
-    /* Mirror the encoder's bit allocation exactly */
+    if (pvq_start >= end) {
+        RESTORE_STACK;
+        return; /* Fine energy only */
+    }
+
+    /* Remaining bits for PVQ — mirror the encoder's allocation */
+    total_bits = (opus_int32)(enh_len - 1) * (8 << BITRES)
+               - (opus_int32)ec_tell_frac(&dec);
+
     {
         int total_coeffs = 0;
         opus_int32 bits_used = 0;
 
-        for (i = start; i < end; i++)
+        for (i = pvq_start; i < end; i++)
             total_coeffs += M * (eBands[i + 1] - eBands[i]);
 
         OPUS_CLEAR(pulses, end);
         OPUS_CLEAR(tf_res, end);
 
-        for (i = start; i < end; i++) {
+        for (i = pvq_start; i < end; i++) {
             int band_N = M * (eBands[i + 1] - eBands[i]);
             opus_int32 band_bits = total_coeffs > 0
                 ? (opus_int32)((opus_int64)total_bits * band_N / total_coeffs)
@@ -282,9 +321,9 @@ void celt_dual_overlay_enhancement(
         balance = total_bits - bits_used;
     }
 
-    /* Overlay only uncoded bands — coded bands keep base decoder's PVQ */
+    /* PVQ-decode enhanced bands, replacing base PVQ for those bands */
     OPUS_CLEAR(collapse_masks, end);
-    quant_all_bands(0, mode, start, end,
+    quant_all_bands(0, mode, pvq_start, end,
           X, C == 2 ? X + N : NULL,
           collapse_masks,
           NULL, pulses, 0, SPREAD_NORMAL,
