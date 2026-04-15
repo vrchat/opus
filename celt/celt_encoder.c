@@ -50,6 +50,7 @@
 #include <stdarg.h>
 #include "celt_lpc.h"
 #include "vq.h"
+#include "celt_dual_internal.h"
 
 
 #ifndef M_PI
@@ -85,6 +86,10 @@ struct OpusCustomEncoder {
    int enable_qext;
    int qext_scale;
 #endif
+
+   /* Dual enhancement: pointer to external save buffer (owned by CeltDualEnhEncoder).
+      Set via celt_encoder_set_dual_save(). NULL when dual encoding is not active. */
+   struct celt_dual_save *dual_save;
 
    /* Everything beyond this point gets cleared on a reset */
 #define ENCODER_RESET_START rng
@@ -1966,8 +1971,8 @@ int celt_encode_with_ec(CELTEncoder * OPUS_RESTRICT st, const opus_res * pcm, in
 
    ALLOC(in, CC*(N+overlap), celt_sig);
 
-   sample_max=MAX32(st->overlap_max, celt_maxabs_res(pcm, CC*(N-overlap)/st->upsample));
-   st->overlap_max=celt_maxabs_res(pcm+CC*(N-overlap)/st->upsample, CC*overlap/st->upsample);
+   sample_max=MAX32(st->overlap_max, celt_maxabs_res(pcm, C*(N-overlap)/st->upsample));
+   st->overlap_max=celt_maxabs_res(pcm+C*(N-overlap)/st->upsample, C*overlap/st->upsample);
    sample_max=MAX32(sample_max, st->overlap_max);
 #ifdef FIXED_POINT
    silence = (sample_max==0);
@@ -2238,6 +2243,18 @@ int celt_encode_with_ec(CELTEncoder * OPUS_RESTRICT st, const opus_res * pcm, in
 
    /* Band normalisation */
    normalise_bands(mode, freq, X, bandE, effEnd, C, M);
+
+   /* Dual enhancement: save normalized coefficients and band energies */
+   if (st->dual_save != NULL) {
+      OPUS_COPY(st->dual_save->X, X, C*N);
+      OPUS_COPY(st->dual_save->bandE, bandE, CC*nbEBands);
+      st->dual_save->N = N;
+      st->dual_save->C = C;
+      st->dual_save->LM = LM;
+      st->dual_save->start = start;
+      st->dual_save->end = end;
+      st->dual_save->valid = 0; /* not yet — codedBands comes later */
+   }
 
    enable_tf_analysis = effectiveBytes>=15*C && !hybrid && st->complexity>=2 && !st->lfe && toneishness < QCONST32(.98f, 29);
 
@@ -2630,6 +2647,12 @@ int celt_encode_with_ec(CELTEncoder * OPUS_RESTRICT st, const opus_res * pcm, in
       st->lastCodedBands = IMIN(st->lastCodedBands+1,IMAX(st->lastCodedBands-1,codedBands));
    else
       st->lastCodedBands = codedBands;
+
+   /* Dual enhancement: save codedBands — marks the save buffer as complete */
+   if (st->dual_save != NULL) {
+      st->dual_save->codedBands = codedBands;
+      st->dual_save->valid = 1;
+   }
 
    quant_fine_energy(mode, start, end, oldBandE, error, NULL, fine_quant, enc, C);
    OPUS_CLEAR(energyError, nbEBands*CC);
@@ -3158,4 +3181,18 @@ bad_arg:
 bad_request:
    va_end(ap);
    return OPUS_UNIMPLEMENTED;
+}
+
+/* --- Dual enhancement accessors (used by celt_dual.c) --- */
+
+void celt_encoder_set_dual_save(void *encoder, struct celt_dual_save *save)
+{
+    CELTEncoder *st = (CELTEncoder *)encoder;
+    st->dual_save = save;
+}
+
+const OpusCustomMode *celt_encoder_get_mode(const void *encoder)
+{
+    const CELTEncoder *st = (const CELTEncoder *)encoder;
+    return st->mode;
 }

@@ -50,6 +50,15 @@
 #include <stdarg.h>
 #include "celt_lpc.h"
 #include "vq.h"
+#include "celt_dual_internal.h"
+
+/* Overlay enhancement PVQ data onto X for uncoded bands.
+   Reads codedBands from the enhancement packet header.
+   Implemented in celt_dual.c. */
+void celt_dual_overlay_enhancement(
+    const CELTMode *mode, celt_norm *X, int C, int N, int M, int LM,
+    int end,
+    const unsigned char *enh_data, int enh_len);
 
 #ifdef ENABLE_DEEP_PLC
 #include "lpcnet.h"
@@ -99,6 +108,11 @@ struct OpusCustomDecoder {
 #ifdef ENABLE_QEXT
    int qext_scale;
 #endif
+
+   /* Dual enhancement: pointer to pending enhancement data (set via celt_dual_enh_set).
+      Consumed and cleared on the next decode call. */
+   const unsigned char *dual_enh_data;
+   int dual_enh_len;
 
    /* Everything beyond this point gets cleared on a reset */
 #define DECODER_RESET_START rng
@@ -1528,6 +1542,14 @@ int celt_decode_with_ec_dred(CELTDecoder * OPUS_RESTRICT st, const unsigned char
       for (i=0;i<C*nbEBands;i++)
          oldBandE[i] = -GCONST(28.f);
    }
+   /* Dual enhancement: overlay PVQ spectral shape for uncoded bands */
+   if (st->dual_enh_data != NULL && st->dual_enh_len > 0) {
+      celt_dual_overlay_enhancement(mode, X, C, N, M, LM,
+            end, st->dual_enh_data, st->dual_enh_len);
+      st->dual_enh_data = NULL;
+      st->dual_enh_len = 0;
+   }
+
    if (st->prefilter_and_fold) {
       prefilter_and_fold(st, N);
    }
@@ -1869,4 +1891,20 @@ bad_arg:
 bad_request:
       va_end(ap);
   return OPUS_UNIMPLEMENTED;
+}
+
+/* --- Dual enhancement accessors (used by celt_dual.c) --- */
+
+void celt_decoder_set_dual_enh(void *decoder, const unsigned char *data, int len)
+{
+    CELTDecoder *st = (CELTDecoder *)decoder;
+    st->dual_enh_data = data;
+    st->dual_enh_len = len;
+}
+
+void celt_decoder_clear_dual_enh(void *decoder)
+{
+    CELTDecoder *st = (CELTDecoder *)decoder;
+    st->dual_enh_data = NULL;
+    st->dual_enh_len = 0;
 }
