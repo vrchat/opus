@@ -2648,11 +2648,10 @@ int celt_encode_with_ec(CELTEncoder * OPUS_RESTRICT st, const opus_res * pcm, in
    else
       st->lastCodedBands = codedBands;
 
-   /* Dual enhancement: save codedBands and base allocation */
+   /* Dual enhancement: save codedBands */
    if (st->dual_save != NULL) {
       st->dual_save->codedBands = codedBands;
       st->dual_save->nbEBands = nbEBands;
-      OPUS_COPY(st->dual_save->base_pulses, pulses, nbEBands);
    }
 
    quant_fine_energy(mode, start, end, oldBandE, error, NULL, fine_quant, enc, C);

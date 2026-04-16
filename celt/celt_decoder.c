@@ -53,13 +53,11 @@
 #include "celt_dual_internal.h"
 
 /* Overlay enhancement onto X and oldBandE.
-   Applies fine energy correction + PVQ spectral shape.
-   Uses base_pulses to decide per-band coded-band replacement.
+   Fine energy correction + PVQ for uncoded bands.
    Implemented in celt_dual.c. */
 void celt_dual_overlay_enhancement(
     const CELTMode *mode, celt_norm *X, celt_glog *oldBandE,
     int C, int N, int M, int LM, int start, int end,
-    const int *base_pulses,
     const unsigned char *enh_data, int enh_len);
 
 #ifdef ENABLE_DEEP_PLC
@@ -115,7 +113,6 @@ struct OpusCustomDecoder {
       Consumed and cleared on the next decode call. */
    const unsigned char *dual_enh_data;
    int dual_enh_len;
-   int dual_base_pulses[21]; /* base per-band PVQ allocation for enhancement overlay */
 
    /* Everything beyond this point gets cleared on a reset */
 #define DECODER_RESET_START rng
@@ -1469,12 +1466,6 @@ int celt_decode_with_ec_dred(CELTDecoder * OPUS_RESTRICT st, const unsigned char
          alloc_trim, &intensity, &dual_stereo, bits, &balance, pulses,
          fine_quant, fine_priority, C, LM, dec, 0, 0, 0);
 
-   /* Save base allocation for dual enhancement overlay */
-   {
-      int nb = IMIN(nbEBands, 21);
-      OPUS_COPY(st->dual_base_pulses, pulses, nb);
-   }
-
    unquant_fine_energy(mode, start, end, oldBandE, NULL, fine_quant, dec, C);
 
    ALLOC(X, C*N, celt_norm);   /**< Interleaved normalised MDCTs */
@@ -1554,8 +1545,7 @@ int celt_decode_with_ec_dred(CELTDecoder * OPUS_RESTRICT st, const unsigned char
    /* Dual enhancement: fine energy correction + PVQ overlay */
    if (st->dual_enh_data != NULL && st->dual_enh_len > 0) {
       celt_dual_overlay_enhancement(mode, X, oldBandE, C, N, M, LM,
-            start, end, st->dual_base_pulses,
-            st->dual_enh_data, st->dual_enh_len);
+            start, end, st->dual_enh_data, st->dual_enh_len);
       st->dual_enh_data = NULL;
       st->dual_enh_len = 0;
    }

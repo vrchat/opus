@@ -18,7 +18,7 @@
 #define CHANNELS     1
 
 static void run_single(const float *pcm, int n, int bitrate,
-                       double *out_nsim, double *out_snr)
+                       double *out_nsim, double *out_snr, long *out_bytes)
 {
     OpusCustomMode *mode;
     OpusCustomEncoder *enc;
@@ -26,23 +26,28 @@ static void run_single(const float *pcm, int n, int bitrate,
     int error, frames = n / FRAME_SIZE;
     float *out = (float *)calloc(n, sizeof(float));
     unsigned char pkt[512];
+    long total_bytes = 0;
 
     mode = opus_custom_mode_create(SAMPLE_RATE, FRAME_SIZE, &error);
     enc = opus_custom_encoder_create(mode, CHANNELS, &error);
     dec = opus_custom_decoder_create(mode, CHANNELS, &error);
     opus_custom_encoder_ctl(enc, OPUS_SET_BITRATE(bitrate));
     opus_custom_encoder_ctl(enc, OPUS_SET_COMPLEXITY(10));
-    opus_custom_encoder_ctl(enc, OPUS_SET_VBR(0));
+    opus_custom_encoder_ctl(enc, OPUS_SET_VBR(1));
+    opus_custom_encoder_ctl(enc, OPUS_SET_VBR_CONSTRAINT(1));
 
     for (int i = 0; i < frames; i++) {
         int len = opus_custom_encode_float(enc, pcm + i * FRAME_SIZE,
                       FRAME_SIZE, pkt, sizeof(pkt));
-        if (len > 0)
+        if (len > 0) {
+            total_bytes += len;
             opus_custom_decode_float(dec, pkt, len, out + i * FRAME_SIZE, FRAME_SIZE);
+        }
     }
 
     QualityResult q = spectral_quality_evaluate(pcm, n, out, n, SAMPLE_RATE);
     *out_nsim = q.mean_nsim;
+    *out_bytes = total_bytes;
 
     /* TD-SNR */
     int d = q.delay_samples;
@@ -61,9 +66,10 @@ static void run_single(const float *pcm, int n, int bitrate,
     opus_custom_mode_destroy(mode);
 }
 
-static void run_dual(const float *pcm, int n, int base_bitrate, int enh_bytes,
+static void run_dual(const float *pcm, int n, int base_bitrate, int frame_bytes,
                      double *out_nsim_base, double *out_nsim_enh,
-                     double *out_snr_base, double *out_snr_enh)
+                     double *out_snr_base, double *out_snr_enh,
+                     long *out_base_bytes, long *out_enh_bytes)
 {
     OpusCustomMode *mode;
     OpusCustomEncoder *enc;
@@ -73,6 +79,7 @@ static void run_dual(const float *pcm, int n, int base_bitrate, int enh_bytes,
     float *out_b = (float *)calloc(n, sizeof(float));
     float *out_e = (float *)calloc(n, sizeof(float));
     unsigned char bpkt[512], epkt[512];
+    long total_base = 0, total_enh = 0;
 
     mode = opus_custom_mode_create(SAMPLE_RATE, FRAME_SIZE, &error);
     enc = opus_custom_encoder_create(mode, CHANNELS, &error);
@@ -81,16 +88,24 @@ static void run_dual(const float *pcm, int n, int base_bitrate, int enh_bytes,
     enh_enc = celt_dual_enh_encoder_create(SAMPLE_RATE, CHANNELS, &error);
     opus_custom_encoder_ctl(enc, OPUS_SET_BITRATE(base_bitrate));
     opus_custom_encoder_ctl(enc, OPUS_SET_COMPLEXITY(10));
-    opus_custom_encoder_ctl(enc, OPUS_SET_VBR(0));
+    opus_custom_encoder_ctl(enc, OPUS_SET_VBR(1));
+    opus_custom_encoder_ctl(enc, OPUS_SET_VBR_CONSTRAINT(1));
     celt_dual_enh_link(enh_enc, enc);
 
     for (int i = 0; i < frames; i++) {
         int blen = opus_custom_encode_float(enc, pcm + i * FRAME_SIZE,
                        FRAME_SIZE, bpkt, sizeof(bpkt));
-        int elen = celt_dual_enh_encode(enh_enc, epkt, enh_bytes);
+        int enh_budget = frame_bytes - (blen > 0 ? blen : 0);
+        int elen = enh_budget >= 2
+            ? celt_dual_enh_encode(enh_enc, epkt, enh_budget)
+            : 0;
         if (blen > 0) {
+            total_base += blen;
             opus_custom_decode_float(dec_b, bpkt, blen, out_b + i * FRAME_SIZE, FRAME_SIZE);
-            if (elen > 0) celt_dual_enh_set(dec_e, epkt, elen);
+            if (elen > 0) {
+                total_enh += elen;
+                celt_dual_enh_set(dec_e, epkt, elen);
+            }
             opus_custom_decode_float(dec_e, bpkt, blen, out_e + i * FRAME_SIZE, FRAME_SIZE);
         }
     }
@@ -99,6 +114,8 @@ static void run_dual(const float *pcm, int n, int base_bitrate, int enh_bytes,
     QualityResult qe = spectral_quality_evaluate(pcm, n, out_e, n, SAMPLE_RATE);
     *out_nsim_base = qb.mean_nsim;
     *out_nsim_enh = qe.mean_nsim;
+    *out_base_bytes = total_base;
+    *out_enh_bytes = total_enh;
 
     /* TD-SNR for both */
     for (int which = 0; which < 2; which++) {
@@ -156,30 +173,40 @@ int main(int argc, char **argv)
         }
         n = (n / FRAME_SIZE) * FRAME_SIZE;
 
+        double duration = n / (double)SAMPLE_RATE;
+
         /* Single reference at total bitrate */
         double ref_nsim, ref_snr;
-        run_single(pcm, n, total_kbps * 1000, &ref_nsim, &ref_snr);
+        long ref_bytes;
+        run_single(pcm, n, total_kbps * 1000, &ref_nsim, &ref_snr, &ref_bytes);
 
         printf("--- %s (%d samples, %.1fs) ---\n", files[f], n, n / 48000.0);
-        printf("Single %dk reference: NSIM=%.4f  SNR=%.1f dB\n\n", total_kbps, ref_nsim, ref_snr);
+        printf("Single %dk reference: NSIM=%.4f  SNR=%.1f dB  actual=%.1f kbps\n\n",
+               total_kbps, ref_nsim, ref_snr, ref_bytes * 8.0 / duration / 1000);
 
-        printf("  %5s  %5s  %5s  | %7s %7s %7s | %7s %7s %7s\n",
-               "base", "enh", "total", "base", "enh", "ref", "base", "enh", "ref");
-        printf("  %5s  %5s  %5s  | %7s %7s %7s | %7s %7s %7s\n",
+        printf("  %5s  %5s  %5s  | %7s %7s %7s | %7s %7s %7s | %s\n",
+               "base", "enh", "total", "base", "enh", "ref", "base", "enh", "ref",
+               "actual kbps (base+enh=total)");
+        printf("  %5s  %5s  %5s  | %7s %7s %7s | %7s %7s %7s |\n",
                "kbps", "kbps", "kbps", "NSIM", "NSIM", "NSIM", "SNR", "SNR", "SNR");
-        printf("  -----  -----  -----  | ------- ------- ------- | ------- ------- -------\n");
+        printf("  -----  -----  -----  | ------- ------- ------- | ------- ------- ------- | ---\n");
+
+        int frame_bytes = total_kbps * 1000 / (50 * 8);
 
         for (int s = 0; s < nsplits; s++) {
             int base_kbps = base_splits[s];
             int enh_kbps = total_kbps - base_kbps;
             if (enh_kbps <= 0) continue;
-            int enh_bytes = enh_kbps * 1000 / (50 * 8);
 
             double nb, ne, sb, se;
-            run_dual(pcm, n, base_kbps * 1000, enh_bytes, &nb, &ne, &sb, &se);
+            long bb, eb;
+            run_dual(pcm, n, base_kbps * 1000, frame_bytes, &nb, &ne, &sb, &se, &bb, &eb);
 
-            printf("  %5d  %5d  %5d  | %7.4f %7.4f %7.4f | %5.1f   %5.1f   %5.1f\n",
-                   base_kbps, enh_kbps, total_kbps, nb, ne, ref_nsim, sb, se, ref_snr);
+            double ab = bb * 8.0 / duration / 1000;
+            double ae = eb * 8.0 / duration / 1000;
+            printf("  %5d  %5d  %5d  | %7.4f %7.4f %7.4f | %5.1f   %5.1f   %5.1f  | %.1f+%.1f=%.1f\n",
+                   base_kbps, enh_kbps, total_kbps, nb, ne, ref_nsim, sb, se, ref_snr,
+                   ab, ae, ab + ae);
         }
         printf("\n");
         free(pcm);

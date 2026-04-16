@@ -198,7 +198,8 @@ static int test_enhancement_quality(void)
 
     opus_custom_encoder_ctl(enc, OPUS_SET_BITRATE(BASE_BITRATE));
     opus_custom_encoder_ctl(enc, OPUS_SET_COMPLEXITY(10));
-    opus_custom_encoder_ctl(enc, OPUS_SET_VBR(0)); /* CBR to force consistent band allocation */
+    opus_custom_encoder_ctl(enc, OPUS_SET_VBR(1));
+    opus_custom_encoder_ctl(enc, OPUS_SET_VBR_CONSTRAINT(1));
 
     celt_dual_enh_link(enh_enc, enc);
 

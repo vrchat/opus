@@ -30,9 +30,9 @@
 #define TOTAL_SAMPLES (DURATION_SEC * SAMPLE_RATE)
 #define NUM_FRAMES    (TOTAL_SAMPLES / FRAME_SIZE)
 
-#define BASE_BITRATE  12000
-#define HIGH_BITRATE  92000
-#define ENH_BYTES     200    /* 80 kbps at 50 fps = 200 bytes/frame */
+#define BASE_BITRATE  28000
+#define TOTAL_BITRATE 48000
+#define FRAME_BYTES   (TOTAL_BITRATE / (50 * 8))  /* per-frame byte budget */
 
 /* ---- Test signal generation ---- */
 
@@ -117,7 +117,8 @@ static float *encode_decode_single(
 
     opus_custom_encoder_ctl(enc, OPUS_SET_BITRATE(bitrate));
     opus_custom_encoder_ctl(enc, OPUS_SET_COMPLEXITY(10));
-    opus_custom_encoder_ctl(enc, OPUS_SET_VBR(0)); /* CBR */
+    opus_custom_encoder_ctl(enc, OPUS_SET_VBR(1));
+    opus_custom_encoder_ctl(enc, OPUS_SET_VBR_CONSTRAINT(1));
 
     dump_packets_open(dump_path, &dump);
     pcm_out = (float *)calloc(num_frames * FRAME_SIZE, sizeof(float));
@@ -152,7 +153,7 @@ static float *encode_decode_single(
 
 static void encode_decode_dual(
     const float *pcm_in, int num_samples,
-    int base_bitrate, int enh_max_bytes,
+    int base_bitrate, int frame_bytes,
     float **out_base, float **out_enh, int *out_len,
     const char *base_dump_path, const char *enh_dump_path)
 {
@@ -176,7 +177,8 @@ static void encode_decode_dual(
 
     opus_custom_encoder_ctl(enc, OPUS_SET_BITRATE(base_bitrate));
     opus_custom_encoder_ctl(enc, OPUS_SET_COMPLEXITY(10));
-    opus_custom_encoder_ctl(enc, OPUS_SET_VBR(0)); /* CBR */
+    opus_custom_encoder_ctl(enc, OPUS_SET_VBR(1));
+    opus_custom_encoder_ctl(enc, OPUS_SET_VBR_CONSTRAINT(1));
 
     celt_dual_enh_link(enh_enc, enc);
 
@@ -194,7 +196,10 @@ static void encode_decode_dual(
             break;
         }
 
-        int enh_len = celt_dual_enh_encode(enh_enc, enh_pkt, enh_max_bytes);
+        int enh_budget = frame_bytes - base_len;
+        int enh_len = enh_budget >= 2
+            ? celt_dual_enh_encode(enh_enc, enh_pkt, enh_budget)
+            : 0;
 
         total_base += dump_packet_write(dump_base, base_pkt, base_len);
         total_enh  += dump_packet_write(dump_enh, enh_pkt, enh_len);
@@ -280,29 +285,26 @@ int main(int argc, char **argv)
 
     num_frames = total_samples / FRAME_SIZE;
 
-    wav_write_f32("original.wav", test_signal, total_samples, SAMPLE_RATE);
-    printf("Saved: original.wav\n");
+    wav_write_f32("test-output/original.wav", test_signal, total_samples, SAMPLE_RATE);
+    printf("Saved: test-output/original.wav\n");
 
-    printf("Encoding: single %d kbps CBR...\n", BASE_BITRATE / 1000);
+    printf("Encoding: single %d kbps (base-only reference)...\n", BASE_BITRATE / 1000);
     out_single_24 = encode_decode_single(test_signal, total_samples,
-                                          BASE_BITRATE, &len_s24,
-                                          "encoded_single_base.bin");
-    wav_write_f32("single_base.wav", out_single_24, len_s24, SAMPLE_RATE);
+                                          BASE_BITRATE, &len_s24, NULL);
+    wav_write_f32("test-output/single_base.wav", out_single_24, len_s24, SAMPLE_RATE);
 
-    printf("Encoding: single %d kbps CBR...\n", HIGH_BITRATE / 1000);
+    printf("Encoding: single %d kbps (total budget reference)...\n", TOTAL_BITRATE / 1000);
     out_single_64 = encode_decode_single(test_signal, total_samples,
-                                          HIGH_BITRATE, &len_s64,
-                                          "encoded_single_high.bin");
-    wav_write_f32("single_high.wav", out_single_64, len_s64, SAMPLE_RATE);
+                                          TOTAL_BITRATE, &len_s64, NULL);
+    wav_write_f32("test-output/single_high.wav", out_single_64, len_s64, SAMPLE_RATE);
 
-    printf("Encoding: dual %d kbps base + %d B/frame enhancement...\n",
-           BASE_BITRATE / 1000, ENH_BYTES);
+    printf("Encoding: dual %d kbps base + enhancement (frame budget %d B)...\n",
+           BASE_BITRATE / 1000, FRAME_BYTES);
     encode_decode_dual(test_signal, total_samples,
-                       BASE_BITRATE, ENH_BYTES,
-                       &out_dual_base, &out_dual_enh, &len_dual,
-                       "encoded_dual_base.bin", "encoded_dual_enh.bin");
-    wav_write_f32("dual_base.wav", out_dual_base, len_dual, SAMPLE_RATE);
-    wav_write_f32("dual_enh.wav", out_dual_enh, len_dual, SAMPLE_RATE);
+                       BASE_BITRATE, FRAME_BYTES,
+                       &out_dual_base, &out_dual_enh, &len_dual, NULL, NULL);
+    wav_write_f32("test-output/dual_base.wav", out_dual_base, len_dual, SAMPLE_RATE);
+    wav_write_f32("test-output/dual_enh.wav", out_dual_enh, len_dual, SAMPLE_RATE);
 
     printf("Saved all WAV files.\n\n");
 
@@ -365,14 +367,14 @@ int main(int argc, char **argv)
     printf("%-28s  %6s  %6s  %8s  %s\n",
            "----------------------------", "------", "------", "--------", "-------");
     printf("%-28s  %6.2f  %6.4f  %5.1fms  %d kbps\n",
-           "Single CELT", q_s24.mos, q_s24.mean_nsim, q_s24.delay_ms, BASE_BITRATE / 1000);
+           "Single (base-only)", q_s24.mos, q_s24.mean_nsim, q_s24.delay_ms, BASE_BITRATE / 1000);
     printf("%-28s  %6.2f  %6.4f  %5.1fms  %d kbps\n",
-           "Single CELT (reference)", q_s64.mos, q_s64.mean_nsim, q_s64.delay_ms, HIGH_BITRATE / 1000);
+           "Single (total budget)", q_s64.mos, q_s64.mean_nsim, q_s64.delay_ms, TOTAL_BITRATE / 1000);
     printf("%-28s  %6.2f  %6.4f  %5.1fms  %d kbps\n",
            "Dual base (enh dropped)", q_base.mos, q_base.mean_nsim, q_base.delay_ms, BASE_BITRATE / 1000);
-    printf("%-28s  %6.2f  %6.4f  %5.1fms  %d+%d kbps\n",
+    printf("%-28s  %6.2f  %6.4f  %5.1fms  %d/%d kbps\n",
            "Dual enhanced", q_enh.mos, q_enh.mean_nsim, q_enh.delay_ms,
-           BASE_BITRATE / 1000, (ENH_BYTES * 50 * 8) / 1000);
+           BASE_BITRATE / 1000, TOTAL_BITRATE / 1000);
 
     printf("\n");
 

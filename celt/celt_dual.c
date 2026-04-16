@@ -84,6 +84,10 @@ void celt_dual_enh_link(CeltDualEnhEncoder *st, void *base_encoder)
    4 bits: step=0.0625 ≈ 0.375 dB, cost=84 bits/frame for 21-band mono */
 #define ENH_FINE_BITS 4
 
+/* Target PVQ quality: bits per MDCT coefficient in Q3 (1/8-bit units).
+   13 = 1.625 bits/coeff, matching quality at 128B with codedBands=15. */
+#define ENH_PVQ_QUALITY_Q3  13
+
 int celt_dual_enh_encode(
     CeltDualEnhEncoder *st,
     unsigned char *data,
@@ -94,7 +98,7 @@ int celt_dual_enh_encode(
     struct celt_dual_save *sv;
     ec_enc enc;
     int i, c, M;
-    int start, end;
+    int start, end, actual_bytes;
     opus_int32 total_bits, balance;
     int pulses[DUAL_MAX_BANDS];
     int tf_res[DUAL_MAX_BANDS];
@@ -115,10 +119,35 @@ int celt_dual_enh_encode(
     end = sv->end;
     M = 1 << sv->LM;
 
+    /* Base coded all bands — no enhancement needed for this frame.
+       Return 0 so the transport layer can skip sending it entirely. */
+    if (start >= end) {
+        sv->valid = 0;
+        RESTORE_STACK;
+        return 0;
+    }
+
+    /* Compute actual packet size from content: fine energy (fixed) +
+       PVQ bytes proportional to uncoded coefficient count.
+       Frames with fewer uncoded bands get smaller packets. */
+    {
+        int fine_bytes = (ENH_FINE_BITS * (end - sv->start) * sv->C + 7) / 8;
+        int uncoded_coeffs = 0;
+        int pvq_bytes;
+
+        for (i = start; i < end; i++)
+            uncoded_coeffs += M * (eBands[i + 1] - eBands[i]);
+
+        pvq_bytes = (uncoded_coeffs * ENH_PVQ_QUALITY_Q3 + 63) / 64;
+        actual_bytes = 1 + fine_bytes + pvq_bytes; /* header + fine + PVQ */
+        if (actual_bytes > max_data_bytes) actual_bytes = max_data_bytes;
+        if (actual_bytes < 2) actual_bytes = 2;
+    }
+
     /* Header byte: PVQ start band (= codedBands) */
     data[0] = (unsigned char)start;
 
-    ec_enc_init(&enc, data + 1, (opus_uint32)(max_data_bytes - 1));
+    ec_enc_init(&enc, data + 1, (opus_uint32)(actual_bytes - 1));
 
     /* Fine energy correction for ALL bands (0..end).
        4-bit uniform quantiser per band per channel.
@@ -134,16 +163,8 @@ int celt_dual_enh_encode(
         } while (++c < sv->C);
     }
 
-    if (start >= end) {
-        /* All bands coded by base — fine energy only */
-        ec_enc_done(&enc);
-        sv->valid = 0;
-        RESTORE_STACK;
-        return max_data_bytes;
-    }
-
     /* Remaining bits for PVQ across uncoded bands */
-    total_bits = (opus_int32)(max_data_bytes - 1) * (8 << BITRES)
+    total_bits = (opus_int32)(actual_bytes - 1) * (8 << BITRES)
                - (opus_int32)ec_tell_frac(&enc);
 
     {
@@ -186,49 +207,10 @@ int celt_dual_enh_encode(
     sv->valid = 0;
 
     RESTORE_STACK;
-    return max_data_bytes;
+    return actual_bytes;
 }
 
 /* --- Enhancement Decoder --- */
-
-struct CeltDualEnhDecoder {
-    const OpusCustomMode *mode;
-    int channels;
-};
-
-CeltDualEnhDecoder *celt_dual_enh_decoder_create(opus_int32 Fs, int channels, int *error)
-{
-    CeltDualEnhDecoder *st;
-    const CELTMode *mode;
-
-    if (channels < 1 || channels > 2) {
-        if (error) *error = OPUS_BAD_ARG;
-        return NULL;
-    }
-
-    mode = opus_custom_mode_create(Fs, Fs / 50, NULL);
-    if (mode == NULL) {
-        if (error) *error = OPUS_BAD_ARG;
-        return NULL;
-    }
-
-    st = (CeltDualEnhDecoder *)opus_alloc(sizeof(CeltDualEnhDecoder));
-    if (st == NULL) {
-        if (error) *error = OPUS_ALLOC_FAIL;
-        return NULL;
-    }
-    st->mode = mode;
-    st->channels = channels;
-
-    if (error) *error = OPUS_OK;
-    return st;
-}
-
-void celt_dual_enh_decoder_destroy(CeltDualEnhDecoder *st)
-{
-    if (st != NULL)
-        opus_free(st);
-}
 
 int celt_dual_enh_set(
     void *base_decoder,
@@ -253,7 +235,6 @@ void celt_dual_enh_clear(void *base_decoder)
 void celt_dual_overlay_enhancement(
     const CELTMode *mode, celt_norm *X, celt_glog *oldBandE,
     int C, int N, int M, int LM, int start, int end,
-    const int *base_pulses,
     const unsigned char *enh_data, int enh_len)
 {
     const opus_int16 *eBands;
